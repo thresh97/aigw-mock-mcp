@@ -1,0 +1,6 @@
+__pycache__/
+.coverage
+CLAUDE.local.md
+# Workspace notes, not part of the published repo
+aigw-mock-mcp.md
+HANDOFF.md
