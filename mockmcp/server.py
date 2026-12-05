@@ -7,12 +7,18 @@ MCP_SERVERS: JSON (inline, or @/path/to/file.json) listing the instances:
     [{"name": "echo", "path": "/echo/mcp", "tools": ["echo"]},
      {"name": "slow", "path": "/slow/mcp", "tools": ["sleep", "stream"], "token_env": "SLOW_TOKEN"}]
 "tools": ["*"] = every registered tool. "token_env" (optional) names an env var holding a bearer token the instance
-requires (Authorization: Bearer <token>). Default: one instance "mock" at /mcp with every tool.
+requires (Authorization: Bearer <token>). "echo" (optional): ["headers", "jwt"] appends the request echo (below) to every
+tool result of that instance. Default: one instance "mock" at /mcp with every tool.
+
+Request echo, for seeing what the gateway forwards: the argument "mock_echo": "headers,jwt" (or "all") on any tool call, or
+the instance's "echo", adds one more text content block after the tool's result: a JSON dump of the request headers
+(credentials as a fingerprint) and every JWT found in a header, decoded without verification.
 
 Stateless: no Mcp-Session-Id. POST <path> takes one JSON-RPC message or a batch. The reply is JSON, or an SSE stream when the
 client accepts text/event-stream and the tool sends progress. GET /healthz answers 200. One JSON log line per request, and
 one per stream ({"mock": "stream", ..., "aborted": true} when the connection closed before the end).
 """
+import base64
 import hashlib
 import json
 import os
@@ -40,6 +46,43 @@ def mask(k, v):
     return v if len(v) <= 64 else f"{v[:40]}…({len(v)} chars)"
 
 
+JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+
+
+def b64json(part):
+    try:
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (ValueError, TypeError):
+        return None
+
+
+def jwts(headers):
+    """Every JWT in a header value, decoded without verification."""
+    found = []
+    for k, v in sorted(headers.items()):
+        for m in JWT_RE.finditer(v):
+            head, payload, sig = (m.group(0).split(".") + [""])[:3]
+            found.append({"header_name": k, "header": b64json(head), "claims": b64json(payload),
+                          "signature": f"<{len(sig)} chars>", "verified": False})
+    return found
+
+
+def echo_parts(value):
+    want = set(value.split(",")) if isinstance(value, str) else set(value or [])
+    if "all" in want:
+        want = {"headers", "jwt"}
+    return sorted(want & {"headers", "jwt"})
+
+
+def echo_block(want, headers):
+    dump = {}
+    if "headers" in want:
+        dump["headers"] = {k: mask(k, v) for k, v in sorted(headers.items())}
+    if "jwt" in want:
+        dump["jwt"] = jwts(headers)
+    return {"type": "text", "text": json.dumps(dump, indent=1, sort_keys=True)}
+
+
 def load_servers(spec, tools):
     """[{name, path, tools: {name: module}, token}] from the MCP_SERVERS value."""
     if not spec:
@@ -61,7 +104,10 @@ def load_servers(spec, tools):
         token = os.environ.get(s["token_env"], "") if s.get("token_env") else ""
         if s.get("token_env") and not token:
             raise ValueError(f"server {name}: env {s['token_env']} is empty")
-        servers.append({"name": name, "path": path.rstrip("/") or "/", "tools": chosen, "token": token})
+        echo = echo_parts(s.get("echo"))
+        if s.get("echo") and not echo:
+            raise ValueError(f"server {name}: echo takes headers, jwt or all")
+        servers.append({"name": name, "path": path.rstrip("/") or "/", "tools": chosen, "token": token, "echo": echo})
     return servers
 
 
@@ -87,7 +133,7 @@ def rpc_error(mid, code, message):
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
 
 
-def handle(server, msg, emit=None):
+def handle(server, msg, emit=None, headers=None):
     """One JSON-RPC message -> response dict, or None for a notification."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         return rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
@@ -108,12 +154,16 @@ def handle(server, msg, emit=None):
         if not mod:
             return rpc_error(mid, -32602, f"unknown tool: {params.get('name')}")
         token = (params.get("_meta") or {}).get("progressToken")
+        args = dict(params.get("arguments") or {})
+        want = echo_parts(args.pop("mock_echo", None)) or server.get("echo") or []
         try:
-            out = mod.run(params.get("arguments") or {}, Ctx(server["name"], token, emit))
-            content = [{"type": "text", "text": out}] if isinstance(out, str) else out
+            out = mod.run(args, Ctx(server["name"], token, emit))
+            content = [{"type": "text", "text": out}] if isinstance(out, str) else list(out)
             result = {"content": content, "isError": False}
         except registry.ToolError as e:
             result = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+        if want:
+            result["content"].append(echo_block(want, {k.lower(): v for k, v in (headers or {}).items()}))
     else:
         return rpc_error(mid, -32601, f"method not found: {method}")
     return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -174,7 +224,7 @@ def make_handler(servers):
             self._log(server, msgs, 200)
             if streams:
                 return self._stream(server, msgs, isinstance(msg, list))
-            out = [r for r in (handle(server, m) for m in msgs) if r is not None]
+            out = [r for r in (handle(server, m, None, dict(self.headers.items())) for m in msgs) if r is not None]
             if not out:
                 return self._send(202)
             self._send(200, out if isinstance(msg, list) else out[0])
@@ -196,7 +246,7 @@ def make_handler(servers):
 
             aborted = False
             try:
-                out = [r for r in (handle(server, m, emit) for m in msgs) if r is not None]
+                out = [r for r in (handle(server, m, emit, dict(self.headers.items())) for m in msgs) if r is not None]
                 if out:
                     emit(out if batch else out[0])
                 self.wfile.write(b"0\r\n\r\n")

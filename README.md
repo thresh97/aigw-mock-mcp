@@ -25,6 +25,15 @@ Progress goes out only when the reply is a stream (the client sent `Accept: text
 `notifications/progress` if the call carried `_meta.progressToken`, otherwise as `notifications/message`. A JSON-only client
 gets the plain result after the same wait.
 
+## Echo what the gateway forwarded
+
+Add `"mock_echo": "headers,jwt"` (or `"all"`) to the arguments of **any** tool call, or set `"echo": ["headers", "jwt"]` on
+a server instance (for clients that can't add arguments). The result gets one more text block after the tool's own: a JSON
+dump of `headers` (credential headers such as `authorization`, `cookie`, `*-key`, `*token*` as `<n chars sha256:xxxxxxxx>`,
+never the value) and/or `jwt` (every JWT found in any header: its header and claims, decoded **without verification**,
+signature replaced by its length). The argument is removed before the tool runs, so it combines with every tool:
+`sleep` + echo shows what arrived after a long call, `stream` + echo after a stream.
+
 ## Server instances
 
 `MCP_SERVERS` (inline JSON, or `@/path/to/file.json`) lists the instances. Default: one instance `mock` at `/mcp` with every
@@ -40,6 +49,7 @@ tool.
 - `tools`: names from the registry, or `["*"]` for all.
 - `token_env` (optional): the name of an env var holding a bearer token; the instance then answers 401 without
   `Authorization: Bearer <token>`.
+- `echo` (optional): `["headers"]`, `["jwt"]` or `["headers", "jwt"]`, appended to every tool result of the instance.
 - Register each instance with the gateway as its own MCP server (`http://<service>/<path>`). One Deployment can serve them
   all, or run one Deployment per instance with a one-entry `MCP_SERVERS`.
 

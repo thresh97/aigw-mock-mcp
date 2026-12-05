@@ -124,6 +124,38 @@ class Handle(unittest.TestCase):
         self.assertEqual(r["content"][0]["text"], "streamed 3 updates")
 
 
+class Echo(unittest.TestCase):
+    JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl"
+
+    def test_argument_echo_combines_with_any_tool(self):
+        s = server.load_servers("", tools.load())[0]
+        hdr = {"Authorization": f"Bearer {self.JWT}", "X-Portkey-Api-Key": "short", "X-Trace": "abc"}
+        r = server.handle(s, rpc("tools/call", name="stream", arguments={"count": 2, "interval": 0, "mock_echo": "all"}),
+                          headers=hdr)["result"]
+        self.assertEqual(r["content"][0]["text"], "streamed 2 updates")
+        dump = json.loads(r["content"][1]["text"])
+        self.assertEqual(dump["headers"]["x-trace"], "abc")
+        self.assertRegex(dump["headers"]["authorization"], r"^Bearer <\d+ chars sha256:[0-9a-f]{8}>$")
+        self.assertRegex(dump["headers"]["x-portkey-api-key"], r"^<5 chars sha256:")
+        self.assertEqual(dump["jwt"], [{"header_name": "authorization", "header": {"alg": "HS256"},
+                                        "claims": {"sub": "1234567890"}, "signature": "<12 chars>", "verified": False}])
+        self.assertNotIn(self.JWT, r["content"][1]["text"])
+        only = json.loads(server.handle(s, rpc("tools/call", name="echo", arguments={"text": "x", "mock_echo": "jwt"}),
+                                        headers=hdr)["result"]["content"][1]["text"])
+        self.assertEqual(sorted(only), ["jwt"])
+        err = server.handle(s, rpc("tools/call", name="sleep", arguments={"seconds": -1, "mock_echo": "headers"}), headers=hdr)
+        self.assertTrue(err["result"]["isError"])
+        self.assertEqual(len(err["result"]["content"]), 2)
+
+    def test_instance_echo(self):
+        s = server.load_servers('[{"name": "e", "path": "/e", "tools": ["echo"], "echo": ["headers"]}]', tools.load())[0]
+        r = server.handle(s, rpc("tools/call", name="echo", arguments={"text": "x"}), headers={"A": "1"})["result"]
+        self.assertEqual(json.loads(r["content"][1]["text"]), {"headers": {"a": "1"}})
+        with self.assertRaises(ValueError):
+            server.load_servers('[{"name": "e", "path": "/e", "echo": ["nope"]}]', tools.load())
+        self.assertIsNone(server.jwts({"x": "eyJub3Rqc29u.eyJub3Rqc29u."})[0]["claims"])
+
+
 class HTTP(unittest.TestCase):
     def setUp(self):
         os.environ["T_SLOW"] = "s3cret"
@@ -179,6 +211,10 @@ class HTTP(unittest.TestCase):
         code, _, body, out = self.post("/slow/mcp", rpc("ping"), {"authorization": "Bearer s3cret"})
         self.assertEqual((code, json.loads(body)["result"]), (200, {}))
         self.assertNotIn("s3cret", out.getvalue())
+        code, _, body, _ = self.post("/slow/mcp", rpc("tools/call", name="sleep", arguments={"seconds": 0, "mock_echo": "headers"}),
+                                     {"authorization": "Bearer s3cret"})
+        echoed = json.loads(json.loads(body)["result"]["content"][1]["text"])
+        self.assertTrue(echoed["headers"]["authorization"].startswith("Bearer <6 chars sha256:"))
 
     def test_parse_error_batch_and_notification(self):
         self.assertEqual(self.post("/echo/mcp", b"{", raw=True)[0], 400)
