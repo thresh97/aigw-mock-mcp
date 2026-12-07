@@ -18,6 +18,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, ROOT)
 from mockmcp import server, tools  # noqa: E402
 
+ALL = ["echo", "get_part", "search_parts", "sleep", "stream", "whoami"]
+
 TWO = json.dumps([{"name": "echo", "path": "/echo/mcp", "tools": ["echo"]},
                   {"name": "slow", "path": "/slow/mcp", "tools": ["sleep", "stream"], "token_env": "T_SLOW"}])
 
@@ -28,7 +30,7 @@ def rpc(method, mid=1, **params):
 
 class Registry(unittest.TestCase):
     def test_builtins(self):
-        self.assertEqual(sorted(tools.load()), ["echo", "sleep", "stream"])
+        self.assertEqual(sorted(tools.load()), ALL)
 
     def test_extra_dir_adds_and_replaces(self):
         with tempfile.TemporaryDirectory() as d:
@@ -41,7 +43,7 @@ class Registry(unittest.TestCase):
             open(os.path.join(d, "_skip.py"), "w").close()
             open(os.path.join(d, "notes.txt"), "w").close()
             t = tools.load(d)
-            self.assertEqual(sorted(t), ["echo", "sleep", "stream", "upper"])
+            self.assertEqual(sorted(t), sorted(ALL + ["upper"]))
             self.assertEqual(t["echo"].TOOL["description"], "replaced")
             s = server.load_servers('[{"name": "a", "path": "/a", "tools": ["upper"]}]', t)[0]
             r = server.handle(s, rpc("tools/call", name="upper", arguments={"text": "hi"}))
@@ -61,7 +63,7 @@ class Servers(unittest.TestCase):
 
     def test_default_is_one_server_with_every_tool(self):
         s = server.load_servers("", self.t)
-        self.assertEqual([(x["name"], x["path"], sorted(x["tools"])) for x in s], [("mock", "/mcp", ["echo", "sleep", "stream"])])
+        self.assertEqual([(x["name"], x["path"], sorted(x["tools"])) for x in s], [("mock", "/mcp", ALL)])
 
     def test_instances_and_tokens(self):
         os.environ["T_SLOW"] = "s3cret"
@@ -100,8 +102,7 @@ class Handle(unittest.TestCase):
 
     def test_methods_and_errors(self):
         self.assertEqual(server.handle(self.s, rpc("ping"))["result"], {})
-        self.assertEqual([t["name"] for t in server.handle(self.s, rpc("tools/list"))["result"]["tools"]],
-                         ["echo", "sleep", "stream"])
+        self.assertEqual([t["name"] for t in server.handle(self.s, rpc("tools/list"))["result"]["tools"]], ALL)
         self.assertIsNone(server.handle(self.s, {"jsonrpc": "2.0", "method": "notifications/initialized"}))
         self.assertEqual(server.handle(self.s, rpc("nope"))["error"]["code"], -32601)
         self.assertEqual(server.handle(self.s, rpc("tools/call", name="nope"))["error"]["code"], -32602)

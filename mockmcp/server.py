@@ -10,6 +10,9 @@ MCP_SERVERS: JSON (inline, or @/path/to/file.json) listing the instances:
 requires (Authorization: Bearer <token>). "echo" (optional): ["headers", "jwt"] appends the request echo (below) to every
 tool result of that instance. Default: one instance "mock" at /mcp with every tool.
 
+"oauth" (optional): protect the instance with OAuth access tokens (RFC 9728 metadata, RS256 JWT validation; see
+mockmcp/oauth.py). "recorder" (optional, lab only): the instance is also a fake authorization server (mockmcp/recorder.py).
+
 Request echo, for seeing what the gateway forwards: the argument "mock_echo": "headers,jwt" (or "all") on any tool call, or
 the instance's "echo", adds one more text content block after the tool's result: a JSON dump of the request headers
 (credentials as a fingerprint) and every JWT found in a header, decoded without verification.
@@ -28,11 +31,15 @@ import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 from . import tools as registry
+from .oauth import AuthError, Protected, split_jwt
+from .recorder import Recorder
+from .rsa import PrivateKey
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 SECRET_HEADER = re.compile(r"authorization|cookie|token|key|secret|password|credential", re.I)
@@ -56,14 +63,14 @@ def b64json(part):
         return None
 
 
-def jwts(headers):
-    """Every JWT in a header value, decoded without verification."""
+def jwts(headers, verified_token=None):
+    """Every JWT in a header value, decoded. "verified" is true only for the token the instance's oauth block validated."""
     found = []
     for k, v in sorted(headers.items()):
         for m in JWT_RE.finditer(v):
             head, payload, sig = (m.group(0).split(".") + [""])[:3]
             found.append({"header_name": k, "header": b64json(head), "claims": b64json(payload),
-                          "signature": f"<{len(sig)} chars>", "verified": False})
+                          "signature": f"<{len(sig)} chars>", "verified": m.group(0) == verified_token})
     return found
 
 
@@ -74,12 +81,12 @@ def echo_parts(value):
     return sorted(want & {"headers", "jwt"})
 
 
-def echo_block(want, headers):
+def echo_block(want, headers, verified_token=None):
     dump = {}
     if "headers" in want:
         dump["headers"] = {k: mask(k, v) for k, v in sorted(headers.items())}
     if "jwt" in want:
-        dump["jwt"] = jwts(headers)
+        dump["jwt"] = jwts(headers, verified_token)
     return {"type": "text", "text": json.dumps(dump, indent=1, sort_keys=True)}
 
 
@@ -107,15 +114,49 @@ def load_servers(spec, tools):
         echo = echo_parts(s.get("echo"))
         if s.get("echo") and not echo:
             raise ValueError(f"server {name}: echo takes headers, jwt or all")
-        servers.append({"name": name, "path": path.rstrip("/") or "/", "tools": chosen, "token": token, "echo": echo})
+        path = path.rstrip("/") or "/"
+        protected, recorder = oauth_for(name, path, s)
+        if protected and token:
+            raise ValueError(f"server {name}: use token_env or oauth, not both")
+        servers.append({"name": name, "path": path, "tools": chosen, "token": token, "echo": echo,
+                        "oauth": protected, "recorder": recorder})
     return servers
+
+
+def oauth_for(name, path, s):
+    """(Protected, Recorder) for an instance's "oauth" and "recorder" settings; (None, None) without them.
+
+    "recorder": true (or {"key_file": "<PEM>", "access_ttl": <seconds>}) makes the instance its own fake authorization
+    server; issuer, jwks_uri and authorization_servers are then derived from oauth.resource and must not be set."""
+    cfg, rec = s.get("oauth"), s.get("recorder")
+    if cfg is None and not rec:
+        return None, None
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("resource"), str):
+        raise ValueError(f"server {name}: oauth needs at least a resource URL")
+    if not rec:
+        return Protected(cfg), None
+    opts = rec if isinstance(rec, dict) else {}
+    if rec is not True and not isinstance(rec, dict) or set(opts) - {"key_file", "access_ttl"}:
+        raise ValueError(f"server {name}: recorder is true or {{key_file, access_ttl}}")
+    derived = [k for k in ("issuer", "jwks_uri", "authorization_servers") if k in cfg]
+    if derived:
+        raise ValueError(f"server {name}: with recorder, oauth {derived} are derived from resource; remove them")
+    key = None
+    if opts.get("key_file"):
+        with open(opts["key_file"]) as f:
+            key = PrivateKey.from_pem(f.read())
+    recorder = Recorder(name, path, cfg["resource"], key=key, scopes=cfg.get("scopes_supported") or (),
+                        access_ttl=int(opts.get("access_ttl", 300)))
+    return Protected({**cfg, **recorder.oauth_defaults()}, jwks_source=recorder.jwks), recorder
 
 
 class Ctx:
     """Passed to a tool's run(). progress() is a no-op unless the reply is a stream."""
 
-    def __init__(self, server, token=None, emit=None):
+    def __init__(self, server, token=None, emit=None, identity=None, headers=None):
         self.server, self._token, self._emit = server, token, emit
+        self.identity = identity  # validated token ({header, claims, signature, verified}) on an oauth instance, else None
+        self.headers = headers or {}  # request headers, lower-case names
 
     def progress(self, progress, total=None, message=None):
         if not self._emit:
@@ -133,7 +174,7 @@ def rpc_error(mid, code, message):
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
 
 
-def handle(server, msg, emit=None, headers=None):
+def handle(server, msg, emit=None, headers=None, identity=None):
     """One JSON-RPC message -> response dict, or None for a notification."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         return rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
@@ -156,28 +197,47 @@ def handle(server, msg, emit=None, headers=None):
         token = (params.get("_meta") or {}).get("progressToken")
         args = dict(params.get("arguments") or {})
         want = echo_parts(args.pop("mock_echo", None)) or server.get("echo") or []
+        low = {k.lower(): v for k, v in (headers or {}).items()}
         try:
-            out = mod.run(args, Ctx(server["name"], token, emit))
+            shown = identity and {k: v for k, v in identity.items() if k != "token"}  # tools never get the raw token
+            out = mod.run(args, Ctx(server["name"], token, emit, shown, low))
             content = [{"type": "text", "text": out}] if isinstance(out, str) else list(out)
             result = {"content": content, "isError": False}
         except registry.ToolError as e:
             result = {"content": [{"type": "text", "text": str(e)}], "isError": True}
         if want:
-            result["content"].append(echo_block(want, {k.lower(): v for k, v in (headers or {}).items()}))
+            result["content"].append(echo_block(want, low, identity and identity.get("token")))
     else:
         return rpc_error(mid, -32601, f"method not found: {method}")
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
+def authenticate(server, authorization):
+    """Identity for a request to an oauth instance; raises AuthError."""
+    claims, token = server["oauth"].authenticate(authorization)
+    header, _, _, sig = split_jwt(token)
+    return {"header": header, "claims": claims, "signature": f"<{len(sig)} bytes, redacted>", "verified": True,
+            "token": token}
+
+
 def make_handler(servers):
     by_path = {s["path"]: s for s in servers}
+    routes = {}  # extra GET/POST paths: protected resource metadata and recorder endpoints -> (server, endpoint)
+    for s in servers:
+        if s["oauth"]:
+            for p in {s["oauth"].metadata_path, "/.well-known/oauth-protected-resource" + s["path"].rstrip("/")}:
+                routes[p] = (s, "prm")
+        if s["recorder"]:
+            routes.update({p: (s, e) for p, e in s["recorder"].routes().items()})
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def _send(self, code, body=None):
+        def _send(self, code, body=None, headers=None):
             data = b"" if body is None else json.dumps(body).encode()
             self.send_response(code)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             if body is not None:
                 self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
@@ -187,17 +247,38 @@ def make_handler(servers):
         def _server(self):
             return by_path.get(self.path.split("?")[0].rstrip("/") or "/")
 
-        def _log(self, server, msgs, status):
+        def _log(self, server, msgs, status, **extra):
             calls = [m for m in msgs if isinstance(m, dict)]
             print(json.dumps({"mock": "request", "server": server and server["name"], "path": self.path.split("?")[0],
                               "status": status, "source_ip": self.client_address[0],
                               "methods": [m.get("method") for m in calls],
                               "tools": [(m.get("params") or {}).get("name") for m in calls if m.get("method") == "tools/call"],
-                              "headers": {k.lower(): mask(k, v) for k, v in sorted(self.headers.items())}}), flush=True)
+                              "headers": {k.lower(): mask(k, v) for k, v in sorted(self.headers.items())}, **extra}),
+                  flush=True)
+
+        def _route(self, method, body=b""):
+            """Answer a protected-resource-metadata or recorder path; False if the path is not one."""
+            path, _, qs = self.path.partition("?")
+            server, endpoint = routes.get(path, (None, None))
+            if not server:
+                return False
+            if endpoint == "prm":
+                if server["recorder"]:
+                    server["recorder"].record("prm")
+                if method != "GET":
+                    self._send(405, {"error": "GET only"})
+                else:
+                    self._send(200, server["oauth"].metadata())
+                return True
+            status, headers, out = server["recorder"].handle(endpoint, method, parse_qs(qs), dict(self.headers.items()), body)
+            self._send(status, out, headers)
+            return True
 
         def do_GET(self):
             if self.path.split("?")[0] == "/healthz":
                 return self._send(200, {"ok": True, "servers": sorted(by_path)})
+            if self._route("GET"):
+                return
             self._send(405 if self._server() else 404, {"error": "POST JSON-RPC to a server path"})
 
         def do_DELETE(self):
@@ -208,11 +289,28 @@ def make_handler(servers):
             n = int(self.headers.get("content-length") or 0)
             raw = self.rfile.read(n) if n else b""
             if not server:
+                if self._route("POST", raw):
+                    return
                 self._log(None, [], 404)
                 return self._send(404, {"error": "not found"})
             if server["token"] and self.headers.get("authorization", "") != f"Bearer {server['token']}":
                 self._log(server, [], 401)
                 return self._send(401, {"error": "unauthorized"})
+            identity, extra = None, {}
+            if server["oauth"]:
+                try:
+                    identity = authenticate(server, self.headers.get("authorization"))
+                except AuthError as e:
+                    if server["recorder"]:
+                        server["recorder"].record("mcp", token="absent" if e.error is None else "rejected", why=e.description)
+                    self._log(server, [], e.status, auth_error=e.description)
+                    body = {"error": e.error or "invalid_request", "error_description": e.description}
+                    return self._send(e.status, body, {"www-authenticate": server["oauth"].challenge(e.error and e)})
+                c = identity["claims"]
+                extra = {"identity": {k: c.get(k) for k in ("sub", "username", "client_id")}}
+                if server["recorder"]:
+                    server["recorder"].record("mcp", token="valid", aud="present" if "aud" in c else "absent",
+                                              scope=c.get("scope", "").split() if isinstance(c.get("scope"), str) else [])
             try:
                 msg = json.loads(raw or b"null")
             except ValueError:
@@ -221,15 +319,15 @@ def make_handler(servers):
             msgs = msg if isinstance(msg, list) else [msg]
             streams = "text/event-stream" in self.headers.get("accept", "") and any(
                 isinstance(m, dict) and m.get("method") == "tools/call" for m in msgs)
-            self._log(server, msgs, 200)
+            self._log(server, msgs, 200, **extra)
             if streams:
-                return self._stream(server, msgs, isinstance(msg, list))
-            out = [r for r in (handle(server, m, None, dict(self.headers.items())) for m in msgs) if r is not None]
+                return self._stream(server, msgs, isinstance(msg, list), identity)
+            out = [r for r in (handle(server, m, None, dict(self.headers.items()), identity) for m in msgs) if r is not None]
             if not out:
                 return self._send(202)
             self._send(200, out if isinstance(msg, list) else out[0])
 
-        def _stream(self, server, msgs, batch):
+        def _stream(self, server, msgs, batch, identity=None):
             """SSE: progress events as tools send them, then the response(s). Written as it goes (chunked)."""
             self.send_response(200)
             for k, v in (("content-type", "text/event-stream"), ("cache-control", "no-cache"),
@@ -246,7 +344,7 @@ def make_handler(servers):
 
             aborted = False
             try:
-                out = [r for r in (handle(server, m, emit, dict(self.headers.items())) for m in msgs) if r is not None]
+                out = [r for r in (handle(server, m, emit, dict(self.headers.items()), identity) for m in msgs) if r is not None]
                 if out:
                     emit(out if batch else out[0])
                 self.wfile.write(b"0\r\n\r\n")
@@ -273,7 +371,9 @@ def main():
     srv = serve(int(os.environ.get("PORT", "8080")), servers)
     for s in servers:
         print(json.dumps({"mock": "server", "name": s["name"], "path": s["path"], "tools": sorted(s["tools"]),
-                          "auth": bool(s["token"])}), flush=True)
+                          "auth": "oauth" if s["oauth"] else bool(s["token"]), "recorder": bool(s["recorder"]),
+                          **({"resource": s["oauth"].resource, "issuer": s["oauth"].issuer} if s["oauth"] else {})}),
+              flush=True)
     print(f"mock MCP listening on :{srv.server_port}", flush=True)
     srv.serve_forever()
 
