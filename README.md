@@ -13,7 +13,7 @@ container image. Companion to [aigw-mock-llm](https://github.com/thresh97/aigw-m
 | `mockmcp/recorder.py`, `mockmcp/rsa.py` | Recorder mode: a fake OAuth authorization server per instance, and the RSA signing it needs (lab only) |
 | `mockmcp/tools/` | The tool registry: one module per tool (`echo`, `sleep`, `stream`, `whoami`, `search_parts`, `get_part`) |
 | `Dockerfile` | The image (`python3 -m mockmcp.server`, runs as nobody) |
-| `tests/` | `python3 -I -m unittest discover tests` (needs `openssl` for test keys; the contract test needs the MCP SDK, below) |
+| `tests/` | `python3 -I -m unittest discover -s tests` (needs `openssl` for test keys; the contract tests need the MCP SDK or `npx`, below) |
 
 ## Tools
 
@@ -174,7 +174,7 @@ the pod) to add it at start-up without rebuilding. A module there with the same 
 ## Tests
 
 ```bash
-python3 -I -m unittest discover tests        # unit tests (stdlib + the openssl CLI) and the contract test
+python3 -I -m unittest discover -s tests     # unit tests (stdlib + the openssl CLI) and the contract tests
 ```
 
 The contract test (`tests/contract/`) starts the server with a recorder instance and drives it with the official MCP Python
@@ -185,6 +185,12 @@ with it:
 ```bash
 python3 -m venv ~/.venvs/mcp-contract && ~/.venvs/mcp-contract/bin/pip install mcp   # or set MCP_CONTRACT_PYTHON
 ```
+
+A second contract test (`tests/contract/test_mcp_remote.py`) runs the same flow with the `mcp-remote` npm client
+(`npx -y mcp-remote@0.18.0`, pinned; override with `MCP_REMOTE_VERSION`), JSON-RPC over its stdin/stdout, and once more
+with `--static-oauth-client-info` (a pre-registered public client, fixed callback port, no registration). The browser it
+opens is `tests/contract/fake_browser.py` via `$BROWSER` (it follows the auto-approved redirect to mcp-remote's callback);
+the token cache goes to a temporary `MCP_REMOTE_CONFIG_DIR`. Linux only; skipped without `npx` or the package.
 
 ## Run
 
