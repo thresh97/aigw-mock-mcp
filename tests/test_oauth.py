@@ -503,6 +503,38 @@ class RecorderHTTP(HTTPBase):
         auths = [e["client_auth"] for e in self.events() if e["endpoint"] == "token" and "client_auth" in e]
         self.assertEqual(auths, ["basic", "basic", "basic", "post"])
 
+    def test_client_credentials_grant(self):
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}}
+        conf = self.register("client_secret_basic")
+        basic = base64.b64encode(f"{conf['client_id']}:{conf['client_secret']}".encode()).decode()
+        form = {"grant_type": "client_credentials", "scope": "parts.read", "resource": self.resource}
+        status, _, tok = self.token(form, {"authorization": f"Basic {basic}"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("refresh_token", tok)
+        self.assertEqual((tok["token_type"], tok["scope"]), ("Bearer", "parts.read"))
+        status, _, body = self.request("POST", "/rec/mcp", rpc, {"authorization": f"Bearer {tok['access_token']}"})
+        self.assertEqual(status, 200)
+        claims = json.loads(body["result"]["content"][0]["text"])["claims"]
+        self.assertEqual((claims["sub"], claims["client_id"], claims["aud"], claims["scope"]),
+                         (conf["client_id"], conf["client_id"], self.resource, "parts.read"))
+        self.assertNotIn("username", claims)
+        # an unregistered (static) client with a secret in the body: accepted, like the other grants
+        self.assertEqual(self.token({**form, "client_id": "static-m2m", "client_secret": "s3cret-value"})[0], 200)
+        # refused: wrong secret, a public client, no secret at all
+        wrong = base64.b64encode(f"{conf['client_id']}:wrong".encode()).decode()
+        self.assertEqual(self.token(form, {"authorization": f"Basic {wrong}"})[0], 401)
+        public = self.register()
+        self.assertEqual(self.token({**form, "client_id": public["client_id"]})[2]["error"], "unauthorized_client")
+        self.assertEqual(self.token({**form, "client_id": "static-m2m"})[2]["error"], "invalid_client")
+        issued = [e for e in self.events() if e["endpoint"] == "token" and e.get("result") == "issued"]
+        self.assertEqual([e["grant_type"] for e in issued], ["client_credentials", "client_credentials"])
+        req = [e for e in self.events() if e["endpoint"] == "token" and "params" in e][0]
+        self.assertEqual((req["params"]["grant_type"], req["params"]["scope"], req["client_auth"], req["resource"]),
+                         ("client_credentials", ["parts.read"], "basic", "present"))
+        self.assertNotIn("s3cret-value", json.dumps(self.events()))
+        meta = self.request("GET", "/.well-known/oauth-authorization-server/rec/mcp/oauth")[2]
+        self.assertIn("client_credentials", meta["grant_types_supported"])
+
     def test_recorded_events_contain_no_secret_values(self):
         client = self.register("client_secret_post")
         verifier, challenge = pkce()

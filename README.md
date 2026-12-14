@@ -131,7 +131,7 @@ The issuer is `<resource>/oauth`; `issuer`, `jwks_uri` and `authorization_server
 | `/.well-known/openid-configuration/rec/mcp/oauth`, `/rec/mcp/oauth/.well-known/openid-configuration` | OIDC discovery |
 | `/rec/mcp/oauth/register` | RFC 7591 registration: returns a `client_id` (and a `client_secret` unless `token_endpoint_auth_method` is `none`) |
 | `/rec/mcp/oauth/authorize` | Auto-approves: `302` to `redirect_uri` with `code`, `state` (as sent) and `iss` (RFC 9207). PKCE optional, `S256` only. Unknown `client_id`s are accepted (pre-registered clients); a registered client's `redirect_uri` must match |
-| `/rec/mcp/oauth/token` | `authorization_code` (code single-use, 120 s, PKCE verified when a challenge was sent) and `refresh_token` (no rotation). Client auth `client_secret_basic`, `client_secret_post` or `none` |
+| `/rec/mcp/oauth/token` | `authorization_code` (code single-use, 120 s, PKCE verified when a challenge was sent) `refresh_token` (no rotation) and `client_credentials` (secret required; no refresh token; `sub` = client id, no `username`, `aud` = `resource` if sent). Client auth `client_secret_basic`, `client_secret_post` or `none` |
 | `/rec/mcp/oauth/jwks.json` | The signing key |
 | `/rec/mcp/_recorder/events` | What was recorded (JSON list, last 1000) |
 

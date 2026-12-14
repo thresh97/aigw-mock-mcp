@@ -7,13 +7,15 @@ oauth.resource is R (for example https://host/rec/mcp), the issuer is R + "/oaut
     /.well-known/openid-configuration{P}/oauth         OIDC discovery (RFC 8414 section 5 placement)
     {P}/oauth/.well-known/openid-configuration         OIDC discovery (OIDC placement)
     {P}/oauth/authorize    GET: auto-approves, redirects to redirect_uri with code, state and iss
-    {P}/oauth/token        POST: authorization_code (PKCE S256 checked when a challenge was sent) and refresh_token
+    {P}/oauth/token        POST: authorization_code (PKCE S256 checked when a challenge was sent), refresh_token, and
+                           client_credentials (RFC 6749 4.4: client authentication with a secret required; no refresh token)
     {P}/oauth/register     POST: RFC 7591 dynamic client registration
     {P}/oauth/jwks.json    the signing key
     {P}/_recorder/events   GET: what was recorded (JSON list)
 
 Access tokens are short-lived RS256 JWTs shaped like Amazon Cognito access tokens (iss, sub, username, client_id,
-token_use=access, scope, aud = resource when the client sent one). They validate through the instance's normal oauth path.
+token_use=access, scope, aud = resource when the client sent one; client_credentials tokens: sub = client_id and no
+username, like Cognito's machine tokens). They validate through the instance's normal oauth path.
 
 Recorded events carry parameter names and shapes, never values: no code, verifier, challenge, state, secret or token
 value is stored or logged. Scope names, enum values (grant_type, code_challenge_method, ...) and URL host + path are kept.
@@ -107,7 +109,7 @@ class Recorder:
         doc = {"issuer": self.issuer, "authorization_endpoint": self.issuer + "/authorize",
                "token_endpoint": self.issuer + "/token", "registration_endpoint": self.issuer + "/register",
                "jwks_uri": self.issuer + "/jwks.json", "response_types_supported": ["code"],
-               "grant_types_supported": ["authorization_code", "refresh_token"],
+               "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
                "code_challenge_methods_supported": ["S256"],
                "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
                "authorization_response_iss_parameter_supported": True}
@@ -261,8 +263,15 @@ class Recorder:
             if not grant_info or grant_info["client_id"] != cid:
                 raise OAuthFail(400, "invalid_grant", "unknown refresh token")
             refresh = None  # no rotation: the client keeps its refresh token
+        elif grant == "client_credentials":
+            # confidential clients only: a registered client was checked above; an unregistered (static) one must send a secret
+            if (client and client["token_endpoint_auth_method"] == "none") or (not client and secret is None):
+                raise OAuthFail(401 if not client else 400, "invalid_client" if not client else "unauthorized_client",
+                                "client_credentials needs client authentication with a secret")
+            grant_info = {"client_id": cid, "scope": form.get("scope"), "resource": form.get("resource"), "machine": True}
+            refresh = None
         else:
-            raise OAuthFail(400, "unsupported_grant_type", "authorization_code or refresh_token")
+            raise OAuthFail(400, "unsupported_grant_type", "authorization_code, refresh_token or client_credentials")
         self.record("token", result="issued", grant_type=grant)
         out = {"access_token": self.issue(grant_info), "token_type": "Bearer", "expires_in": self.access_ttl}
         if grant_info["scope"]:
@@ -276,6 +285,9 @@ class Recorder:
         claims = {"iss": self.issuer, "sub": "00000000-0000-4000-8000-recorder0001", "username": "recorder-user",
                   "client_id": grant["client_id"], "token_use": "access", "scope": grant["scope"] or "",
                   "auth_time": now, "iat": now, "exp": now + self.access_ttl, "jti": secrets.token_hex(8)}
+        if grant.get("machine"):            # no user: Cognito puts the client id in sub and has no username
+            claims["sub"] = grant["client_id"]
+            del claims["username"], claims["auth_time"]
         if grant.get("resource"):
             claims["aud"] = grant["resource"]
         return self.key.sign_jwt(claims)
