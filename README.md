@@ -55,8 +55,13 @@ tool.
 ```
 
 - `tools`: names from the registry, or `["*"]` for all.
+- `tool_suffix` (optional, 1-32 of `A-Z a-z 0-9 _ - .`): appended to every tool name the instance lists and accepts
+  (`"_oauth"` → `echo_oauth`, `whoami_oauth`). Use it when several instances differ only in how they authenticate, so a
+  client connected to all of them sees distinct tool names and a trace shows which instance answered.
 - `token_env` (optional): the name of an env var holding a bearer token; the instance then answers 401 without
   `Authorization: Bearer <token>`.
+- `header_name` (optional, with `token_env`): require the token as the whole value of this header instead (for example
+  `"x-api-key"`: `x-api-key: <token>`, no `Bearer` prefix). `Authorization` is then not checked. Compared in constant time.
 - `echo` (optional): `["headers"]`, `["jwt"]` or `["headers", "jwt"]`, appended to every tool result of the instance.
 - `oauth` (optional): protect the instance with OAuth access tokens (below). Not together with `token_env`.
 - `recorder` (optional, lab only): make the instance its own fake authorization server (below).
@@ -134,6 +139,10 @@ The issuer is `<resource>/oauth`; `issuer`, `jwks_uri` and `authorization_server
 | `/rec/mcp/oauth/token` | `authorization_code` (code single-use, 120 s, PKCE verified when a challenge was sent), `refresh_token` (no rotation) and `client_credentials` (secret required; no refresh token; `sub` = client id, no `username`, `aud` = `resource` if sent). Client auth `client_secret_basic`, `client_secret_post` or `none` |
 | `/rec/mcp/oauth/jwks.json` | The signing key |
 | `/rec/mcp/_recorder/events` | What was recorded (JSON list, last 1000) |
+
+For `client_credentials`, an unregistered (static) `client_id` is accepted with **any** secret (it only has to be
+present), so a gateway configured with a fixed client id and secret keeps working across mock restarts. A registered
+confidential client's secret is checked.
 
 Access tokens are RS256 JWTs shaped like Cognito access tokens (`iss`, `sub`, `username: recorder-user`, `client_id`,
 `token_use: access`, `scope` as requested, `aud` = the `resource` sent on authorize, if any). They go through the same

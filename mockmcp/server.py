@@ -6,9 +6,11 @@ path with its own set of tools from the registry (mockmcp/tools). Lab test tool,
 MCP_SERVERS: JSON (inline, or @/path/to/file.json) listing the instances:
     [{"name": "echo", "path": "/echo/mcp", "tools": ["echo"]},
      {"name": "slow", "path": "/slow/mcp", "tools": ["sleep", "stream"], "token_env": "SLOW_TOKEN"}]
-"tools": ["*"] = every registered tool. "token_env" (optional) names an env var holding a bearer token the instance
-requires (Authorization: Bearer <token>). "echo" (optional): ["headers", "jwt"] appends the request echo (below) to every
-tool result of that instance. Default: one instance "mock" at /mcp with every tool.
+"tools": ["*"] = every registered tool. "tool_suffix" (optional, e.g. "_oauth") is appended to every tool name the
+instance lists and accepts, so instances that differ only in auth show distinct tool names. "token_env" (optional) names an
+env var holding a bearer token the instance requires (Authorization: Bearer <token>); with "header_name" (optional, e.g.
+"x-api-key") the token is required as that header's whole value instead. "echo" (optional): ["headers", "jwt"] appends
+the request echo (below) to every tool result of that instance. Default: one instance "mock" at /mcp with every tool.
 
 "oauth" (optional): protect the instance with OAuth access tokens (RFC 9728 metadata, RS256 JWT validation; see
 mockmcp/oauth.py). "recorder" (optional, lab only): the instance is also a fake authorization server (mockmcp/recorder.py).
@@ -23,6 +25,7 @@ one per stream ({"mock": "stream", ..., "aborted": true} when the connection clo
 """
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -43,6 +46,14 @@ VERSION = "0.2.0"
 
 
 SECRET_HEADER = re.compile(r"authorization|cookie|token|key|secret|password|credential", re.I)
+TOOL_SUFFIX = re.compile(r"[A-Za-z0-9_.-]{1,32}")
+HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def token_ok(server, headers):
+    """The instance's static token is present: "Authorization: Bearer <token>", or the whole value of its header_name."""
+    want = server["token"] if server["token_header"] != "authorization" else f"Bearer {server['token']}"
+    return hmac.compare_digest(headers.get(server["token_header"], "").encode(), want.encode())
 
 
 def mask(k, v):
@@ -107,10 +118,17 @@ def load_servers(spec, tools):
         unknown = [t for t in want if t != "*" and t not in tools]
         if unknown:
             raise ValueError(f"server {name}: unknown tools {unknown}; registered: {sorted(tools)}")
-        chosen = dict(tools) if "*" in want else {t: tools[t] for t in want}
+        suffix = s.get("tool_suffix") or ""
+        if not isinstance(suffix, str) or (suffix and not TOOL_SUFFIX.fullmatch(suffix)):
+            raise ValueError(f"server {name}: tool_suffix takes 1-32 of A-Z a-z 0-9 _ - .")
+        chosen = {t + suffix: m for t, m in (tools.items() if "*" in want else ((t, tools[t]) for t in want))}
         token = os.environ.get(s["token_env"], "") if s.get("token_env") else ""
         if s.get("token_env") and not token:
             raise ValueError(f"server {name}: env {s['token_env']} is empty")
+        header = s.get("header_name")
+        if header is not None and (not token or not isinstance(header, str) or not HEADER_NAME.fullmatch(header)):
+            raise ValueError(f"server {name}: header_name needs token_env and a header name (A-Z a-z 0-9 -)")
+        header = (header or "authorization").lower()
         echo = echo_parts(s.get("echo"))
         if s.get("echo") and not echo:
             raise ValueError(f"server {name}: echo takes headers, jwt or all")
@@ -119,7 +137,7 @@ def load_servers(spec, tools):
         if protected and token:
             raise ValueError(f"server {name}: use token_env or oauth, not both")
         servers.append({"name": name, "path": path, "tools": chosen, "token": token, "echo": echo,
-                        "oauth": protected, "recorder": recorder})
+                        "token_header": header, "oauth": protected, "recorder": recorder})
     return servers
 
 
@@ -189,7 +207,7 @@ def handle(server, msg, emit=None, headers=None, identity=None):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [m.TOOL for m in server["tools"].values()]}
+        result = {"tools": [dict(m.TOOL, name=n) for n, m in server["tools"].items()]}
     elif method == "tools/call":
         mod = server["tools"].get(params.get("name"))
         if not mod:
@@ -293,7 +311,7 @@ def make_handler(servers):
                     return
                 self._log(None, [], 404)
                 return self._send(404, {"error": "not found"})
-            if server["token"] and self.headers.get("authorization", "") != f"Bearer {server['token']}":
+            if server["token"] and not token_ok(server, self.headers):
                 self._log(server, [], 401)
                 return self._send(401, {"error": "unauthorized"})
             identity, extra = None, {}

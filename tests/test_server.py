@@ -85,9 +85,27 @@ class Servers(unittest.TestCase):
     def test_invalid(self):
         for spec in ('[{"name": "a", "path": "x"}]', '[{"path": "/a"}]', '[{"name": "a", "path": "/healthz"}]',
                      '[{"name": "a", "path": "/a"}, {"name": "b", "path": "/a"}]',
-                     '[{"name": "a", "path": "/a", "tools": ["nope"]}]', '[{"name": "a", "path": "/a", "token_env": "UNSET_X"}]'):
+                     '[{"name": "a", "path": "/a", "tools": ["nope"]}]', '[{"name": "a", "path": "/a", "token_env": "UNSET_X"}]',
+                     '[{"name": "a", "path": "/a", "tool_suffix": "bad suffix"}]', '[{"name": "a", "path": "/a", "tool_suffix": 3}]',
+                     '[{"name": "a", "path": "/a", "header_name": "x-api-key"}]'):
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 server.load_servers(spec, self.t)
+        os.environ["T_X"] = "v"
+        try:
+            with self.assertRaises(ValueError):
+                server.load_servers('[{"name": "a", "path": "/a", "token_env": "T_X", "header_name": "x api"}]', self.t)
+        finally:
+            del os.environ["T_X"]
+
+    def test_tool_suffix(self):
+        s = server.load_servers('[{"name": "o", "path": "/o", "tools": ["echo", "whoami"], "tool_suffix": "_oauth_cc"}]', self.t)[0]
+        self.assertEqual(sorted(s["tools"]), ["echo_oauth_cc", "whoami_oauth_cc"])
+        listed = server.handle(s, rpc("tools/list"))["result"]["tools"]
+        self.assertEqual([t["name"] for t in listed], ["echo_oauth_cc", "whoami_oauth_cc"])
+        self.assertEqual(self.t["echo"].TOOL["name"], "echo")  # the registry's own definition is untouched
+        r = server.handle(s, rpc("tools/call", name="echo_oauth_cc", arguments={"text": "hi"}))["result"]
+        self.assertEqual(r["content"][0]["text"], "hi")
+        self.assertEqual(server.handle(s, rpc("tools/call", name="echo", arguments={"text": "hi"}))["error"]["code"], -32602)
 
 
 class Handle(unittest.TestCase):
@@ -216,6 +234,29 @@ class HTTP(unittest.TestCase):
                                      {"authorization": "Bearer s3cret"})
         echoed = json.loads(json.loads(body)["result"]["content"][1]["text"])
         self.assertTrue(echoed["headers"]["authorization"].startswith("Bearer <6 chars sha256:"))
+
+    def test_named_header_token(self):
+        os.environ["T_KEY"] = "k3y-value"
+        srv = server.serve(0, server.load_servers(json.dumps([{"name": "hdr", "path": "/hdr/mcp", "tools": ["echo"],
+                                                                "token_env": "T_KEY", "header_name": "X-Api-Key"}]),
+                                                  tools.load()), "127.0.0.1")
+        del os.environ["T_KEY"]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base, self.base = self.base, f"http://127.0.0.1:{srv.server_port}"
+        try:
+            self.assertEqual(self.post("/hdr/mcp", rpc("ping"))[0], 401)
+            self.assertEqual(self.post("/hdr/mcp", rpc("ping"), {"authorization": "Bearer k3y-value"})[0], 401)
+            self.assertEqual(self.post("/hdr/mcp", rpc("ping"), {"x-api-key": "Bearer k3y-value"})[0], 401)
+            code, _, body, out = self.post("/hdr/mcp", rpc("tools/call", name="echo", arguments={"text": "x", "mock_echo": "headers"}),
+                                           {"x-api-key": "k3y-value"})
+            self.assertEqual(code, 200)
+            self.assertNotIn("k3y-value", out.getvalue() + body.decode())
+            echoed = json.loads(json.loads(body)["result"]["content"][1]["text"])
+            self.assertTrue(echoed["headers"]["x-api-key"].startswith("<9 chars sha256:"))
+        finally:
+            self.base = base
+            srv.shutdown()
+            srv.server_close()
 
     def test_parse_error_batch_and_notification(self):
         self.assertEqual(self.post("/echo/mcp", b"{", raw=True)[0], 400)
