@@ -22,7 +22,7 @@ container image. Companion to [aigw-mock-llm](https://github.com/thresh97/aigw-m
 | `echo` | `text` | Returns `text` | The basic path through the gateway |
 | `sleep` | `seconds` (≤ 3600) | Sends nothing for that long, then returns | Idle timeouts on every hop (load balancers, proxies, the gateway's own MCP timeouts) |
 | `stream` | `count`, `interval` | Sends `count` progress events, one every `interval` seconds, then returns | Buffering (do events arrive as sent, or all at the end?) and stream survival |
-| `whoami` | none | Returns the access token's header and claims (signature redacted): validated on an `oauth` instance (`"verified": true`), otherwise the `Authorization` JWT decoded without verification | Which user and client reached the upstream |
+| `whoami` | none | Returns the access token's header and claims (signature redacted): validated on an `oauth` instance (`"verified": true`), otherwise the `Authorization` JWT decoded without verification. Plus `user_jwt` (the gateway's identity assertion, verified when the instance has a `user_jwt` setting) and `obo`: the user, the acting party (`azp`, `client_id`, `act`) and the agent named in the assertion, each with the token it came from and whether that token was verified | Which user, which client and which agent reached the upstream, and on whose behalf |
 | `search_parts` | `query` | Searches a small canned list of **invented** parts (all words must match) | A read-only "business" tool behind OAuth |
 | `get_part` | `part_number` | Details of one invented part (case-insensitive) | Same |
 
@@ -65,6 +65,9 @@ tool.
 - `echo` (optional): `["headers"]`, `["jwt"]` or `["headers", "jwt"]`, appended to every tool result of the instance.
 - `oauth` (optional): protect the instance with OAuth access tokens (below). Not together with `token_env`.
 - `recorder` (optional, lab only): make the instance its own fake authorization server (below).
+- `user_jwt` (optional): verify a gateway's identity assertion header for `whoami`: `{"jwks_uri": "...", "issuer": "...",
+  "header": "x-user-jwt"}` (header default `x-user-jwt`; RS256 only, `iss` exact when set, `exp` required). For the AIRS
+  AI Gateway: `jwks_uri` `<MCP host>/.well-known/jwks.json`, `issuer` `portkey-mcp-gateway`. It doesn't gate requests.
 - Register each instance with the gateway as its own MCP server (`http://<service>/<path>`). One Deployment can serve them
   all, or run one Deployment per instance with a one-entry `MCP_SERVERS`.
 
@@ -94,6 +97,7 @@ tool.
 | `required_scopes` | no | Every one must be in the token's space-separated `scope` claim, else 403 |
 | `audience` | no | `ignore` (default) or `require-resource`: `aud` (string, or list) must contain `resource` |
 | `allowed_client_ids` | no | When set, the `client_id` claim must be one of them |
+| `token_use` | no | Required value of the `token_use` claim. Default `access` (Amazon Cognito access tokens); `null` skips the check (Keycloak and most other IdPs don't send it) |
 
 - `GET /.well-known/oauth-protected-resource<path>` serves the RFC 9728 metadata (`resource`, `authorization_servers`,
   `scopes_supported`, `bearer_methods_supported: ["header"]`). If `resource` has a different path than the instance,

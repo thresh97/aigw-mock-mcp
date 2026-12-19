@@ -367,6 +367,75 @@ class Tools(unittest.TestCase):
                                                                                      "claims": None})
 
 
+
+GW_ISS = "portkey-mcp-gateway"
+
+
+def user_jwt(source=None):
+    return oauth.UserJWT({"jwks_uri": "https://gw.example.test/.well-known/jwks.json", "issuer": GW_ISS},
+                         jwks_source=source or (lambda: jwks(KEYS["a"])), clock=lambda: NOW)
+
+
+def assertion(**over):
+    c = {"iss": GW_ISS, "email": "user@example.test", "username": "portkey-user-1", "client_id": "pk_agent",
+         "workspace_id": "ws-1", "scope": "mcp:*", "iat": NOW - 5, "exp": NOW + 300}
+    c.update(over)
+    return {k: v for k, v in c.items() if v is not None}
+
+
+class OBO(unittest.TestCase):
+    def test_token_use_optional(self):
+        token = sign(KEYS["a"], claims(token_use=None))
+        with self.assertRaises(AuthError):
+            protected().validate(token)                      # default: Cognito's token_use == access
+        self.assertEqual(protected(token_use=None).validate(token)["sub"], "user-a-sub")
+        with self.assertRaises(ValueError):
+            protected(token_use=5)
+
+    def test_user_jwt_check(self):
+        uj = user_jwt()
+        good = sign(KEYS["a"], assertion())
+        r = uj.check({"x-user-jwt": good})
+        self.assertEqual((r["present"], r["verified"], r["claims"]["client_id"]), (True, True, "pk_agent"))
+        self.assertNotIn(good.split(".")[2], json.dumps(r))
+        self.assertEqual(uj.check({})["present"], False)
+        for token, why in ((sign(KEYS["b"], assertion(), kid=KEYS["a"].kid), "bad signature"),
+                           (sign(KEYS["a"], assertion(iss="someone-else")), "iss mismatch"),
+                           (sign(KEYS["a"], assertion(exp=NOW - 3600)), "expired or no exp"),
+                           (sign(KEYS["a"], assertion(), kid="nope"), "unknown kid"),
+                           ("not-a-jwt", "malformed JWT")):
+            with self.subTest(why=why):
+                r = uj.check({"x-user-jwt": token})
+                self.assertEqual((r["verified"], r["error"]), (False, why))
+        with self.assertRaises(ValueError):
+            oauth.UserJWT({"jwks_uri": "nope"})
+        with self.assertRaises(ValueError):
+            oauth.UserJWT({"jwks_uri": "https://x/jwks", "extra": 1})
+
+    def test_whoami_obo_summary(self):
+        s = server.load_servers('[{"name": "obo", "path": "/obo/mcp", "tools": ["whoami"]}]', tools.load())[0]
+        s["user_jwt"] = user_jwt()
+        identity = {"verified": True, "header": {"alg": "RS256"}, "signature": "<256 bytes, redacted>", "token": "t",
+                    "claims": {"iss": "https://idp.example.test/realms/r", "sub": "kc-user-1", "preferred_username": "user-a",
+                               "email": "user@example.test", "azp": "gateway-upstream", "aud": RES, "scope": "upstream.read",
+                               "act": {"client_id": "ai-gateway"}}}
+        r = server.handle(s, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
+                          headers={"x-user-jwt": sign(KEYS["a"], assertion())}, identity=identity)["result"]
+        who = json.loads(r["content"][0]["text"])
+        obo = who["obo"]
+        self.assertEqual((obo["user"]["from"], obo["user"]["verified"], obo["user"]["preferred_username"]),
+                         ("access token", True, "user-a"))
+        self.assertEqual((obo["acting_party"]["azp"], obo["acting_party"]["act"]), ("gateway-upstream", {"client_id": "ai-gateway"}))
+        self.assertEqual((obo["agent"]["client_id"], obo["agent"]["verified"]), ("pk_agent", True))
+        self.assertTrue(who["user_jwt"]["verified"])
+        self.assertNotIn('"token"', r["content"][0]["text"])
+        # no access token, unverified assertion only: the user comes from the assertion, marked unverified
+        s["user_jwt"] = None
+        r = server.handle(s, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
+                          headers={"x-user-jwt": sign(KEYS["a"], assertion())})["result"]
+        obo = json.loads(r["content"][0]["text"])["obo"]
+        self.assertEqual((obo["user"]["from"], obo["user"]["verified"], obo["agent"]["verified"]), ("user_jwt", False, False))
+
 class Config(unittest.TestCase):
     def test_oauth_and_recorder_config(self):
         t = tools.load()

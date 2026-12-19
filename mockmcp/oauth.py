@@ -20,7 +20,7 @@ LEEWAY = 60  # seconds of clock skew allowed on exp / nbf
 JWKS_MIN_REFETCH = 30  # seconds between JWKS fetches triggered by an unknown kid
 SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")  # DER DigestInfo prefix (RFC 8017 9.2 note 1)
 OAUTH_KEYS = ("issuer", "jwks_uri", "resource", "authorization_servers", "scopes_supported", "required_scopes",
-              "audience", "allowed_client_ids")
+              "audience", "allowed_client_ids", "token_use")
 
 
 class AuthError(Exception):
@@ -139,6 +139,11 @@ class Protected:
         if self.audience not in ("ignore", "require-resource"):
             raise ValueError("oauth.audience must be ignore or require-resource")
         self.allowed_client_ids = list(cfg.get("allowed_client_ids") or [])
+        # token_use: required value of the token_use claim (Amazon Cognito access tokens: "access", the default);
+        # null or "" skips the check (Keycloak and most other IdPs don't send token_use).
+        self.token_use = cfg.get("token_use", "access")
+        if self.token_use is not None and not isinstance(self.token_use, str):
+            raise ValueError("oauth.token_use must be a string or null")
         self.jwks = JWKSCache(jwks_source or self.jwks_uri)
         self.clock = clock
         u = urlsplit(self.resource)
@@ -186,8 +191,8 @@ class Protected:
             raise bad("expired or no exp")
         if nbf is not None and (not isinstance(nbf, (int, float)) or nbf - LEEWAY > now):
             raise bad("not yet valid (nbf)")
-        if claims.get("token_use") != "access":
-            raise bad("token_use is not access")
+        if self.token_use and claims.get("token_use") != self.token_use:
+            raise bad(f"token_use is not {self.token_use}")
         if self.allowed_client_ids and claims.get("client_id") not in self.allowed_client_ids:
             raise bad("client_id not allowed")
         if self.audience == "require-resource" and self.resource not in _claim_list(claims.get("aud")):
@@ -204,3 +209,51 @@ class Protected:
         if scheme.lower() != "bearer" or not token.strip():
             raise AuthError(401, None, "no bearer token")
         return self.validate(token.strip()), token.strip()
+
+
+class UserJWT:
+    """Verifies an identity assertion a gateway adds to requests (for example the AIRS AI Gateway's X-User-JWT:
+    RS256, iss portkey-mcp-gateway, keys at <MCP host>/.well-known/jwks.json). Instance setting "user_jwt":
+    {"jwks_uri": ..., "issuer": ..., "header": "x-user-jwt"}. check() never raises: it reports what it found."""
+
+    KEYS = ("jwks_uri", "issuer", "header")
+
+    def __init__(self, cfg, jwks_source=None, clock=time.time):
+        unknown = sorted(set(cfg) - set(self.KEYS))
+        if unknown:
+            raise ValueError(f"user_jwt: unknown keys {unknown}")
+        if not isinstance(cfg.get("jwks_uri"), str) or not cfg["jwks_uri"].startswith(("https://", "http://")):
+            raise ValueError("user_jwt.jwks_uri must be an http(s) URL")
+        self.issuer = cfg.get("issuer")
+        self.header = (cfg.get("header") or "x-user-jwt").lower()
+        self.jwks = JWKSCache(jwks_source or cfg["jwks_uri"])
+        self.clock = clock
+
+    def check(self, headers):
+        """{present, verified, header, claims, error} for the configured request header (lower-case names)."""
+        token = (headers or {}).get(self.header, "").strip()
+        if not token:
+            return {"present": False, "verified": False, "header_name": self.header}
+        out = {"present": True, "verified": False, "header_name": self.header}
+        try:
+            header, claims, signing_input, sig = split_jwt(token)
+        except (ValueError, TypeError):
+            return {**out, "error": "malformed JWT"}
+        out.update({"header": header, "claims": claims, "signature": f"<{len(sig)} bytes, redacted>"})
+        if header.get("alg") != "RS256":
+            return {**out, "error": f"alg {header.get('alg')!r} not accepted (RS256 only)"}
+        try:
+            key = self.jwks.get(header.get("kid"))
+        except Exception as e:  # JWKS unreachable
+            return {**out, "error": f"JWKS unavailable ({type(e).__name__})"}
+        if key is None:
+            return {**out, "error": "unknown kid"}
+        if not rs256_verify(key[0], key[1], signing_input, sig):
+            return {**out, "error": "bad signature"}
+        if self.issuer and claims.get("iss") != self.issuer:
+            return {**out, "error": "iss mismatch"}
+        exp = claims.get("exp")
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp + LEEWAY <= self.clock():
+            return {**out, "error": "expired or no exp"}
+        return {**out, "verified": True}
+

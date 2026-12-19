@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
 from . import tools as registry
-from .oauth import AuthError, Protected, split_jwt
+from .oauth import AuthError, Protected, UserJWT, split_jwt
 from .recorder import Recorder
 from .rsa import PrivateKey
 
@@ -136,8 +136,9 @@ def load_servers(spec, tools):
         protected, recorder = oauth_for(name, path, s)
         if protected and token:
             raise ValueError(f"server {name}: use token_env or oauth, not both")
+        user_jwt = UserJWT(s["user_jwt"]) if s.get("user_jwt") else None
         servers.append({"name": name, "path": path, "tools": chosen, "token": token, "echo": echo,
-                        "token_header": header, "oauth": protected, "recorder": recorder})
+                        "token_header": header, "oauth": protected, "recorder": recorder, "user_jwt": user_jwt})
     return servers
 
 
@@ -171,8 +172,9 @@ def oauth_for(name, path, s):
 class Ctx:
     """Passed to a tool's run(). progress() is a no-op unless the reply is a stream."""
 
-    def __init__(self, server, token=None, emit=None, identity=None, headers=None):
+    def __init__(self, server, token=None, emit=None, identity=None, headers=None, user_jwt=None):
         self.server, self._token, self._emit = server, token, emit
+        self.user_jwt = user_jwt  # UserJWT verifier of the instance ("user_jwt" setting), else None
         self.identity = identity  # validated token ({header, claims, signature, verified}) on an oauth instance, else None
         self.headers = headers or {}  # request headers, lower-case names
 
@@ -218,7 +220,7 @@ def handle(server, msg, emit=None, headers=None, identity=None):
         low = {k.lower(): v for k, v in (headers or {}).items()}
         try:
             shown = identity and {k: v for k, v in identity.items() if k != "token"}  # tools never get the raw token
-            out = mod.run(args, Ctx(server["name"], token, emit, shown, low))
+            out = mod.run(args, Ctx(server["name"], token, emit, shown, low, server.get("user_jwt")))
             content = [{"type": "text", "text": out}] if isinstance(out, str) else list(out)
             result = {"content": content, "isError": False}
         except registry.ToolError as e:
